@@ -22,7 +22,7 @@ import traceback
 import urllib.parse
 from datetime import datetime
 
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 
 
 # ----------------------------------------------------------------------------
@@ -376,7 +376,7 @@ class RouterClient(object):
     """Talks to the Zyxel/WE router. One session per process, guarded by a lock."""
 
     def __init__(self, host="192.168.1.1", password="", user="admin",
-                 scheme="https", port=None, diag=None, timeout=12):
+                 scheme="https", port=None, diag=None, timeout=5):
         self.host = host
         self.user = user
         self.password = password
@@ -1782,6 +1782,9 @@ summary { cursor: pointer; color: #0b6b4f; font-size: 16px; }
 .two { display: flex; gap: 10px; }
 .two > div { flex: 1; }
 .hint { font-size: 14px; color: #64748b; margin-top: 6px; }
+.spin { width: 40px; height: 40px; border: 4px solid #dfe7ef; border-top-color: #0b6b4f;
+  border-radius: 50%; margin: 10px auto; animation: sp .9s linear infinite; }
+@keyframes sp { to { transform: rotate(360deg); } }
 """
 
 NAV = [
@@ -1836,11 +1839,20 @@ class AppState(object):
         self.router_info = {}
         self.devices = []
         self.last_poll = 0
+        self.last_attempt = 0.0
         self.poll_note = ""
         self.lock = threading.RLock()
 
-    def refresh(self):
-        with self.lock:
+    def refresh(self, force=False, blocking=True):
+        """Talk to the router. Never called before a page has been sent to the browser."""
+        if not force and self.last_error is not None and (time.time() - self.last_attempt) < 15:
+            return self.devices
+        if blocking:
+            self.lock.acquire()
+        elif not self.lock.acquire(False):
+            return self.devices
+        try:
+            self.last_attempt = time.time()
             try:
                 self.client.login()
                 self.connected = True
@@ -1854,6 +1866,16 @@ class AppState(object):
                 self.connected = False
                 self.last_error = exc
                 return []
+            except Exception as exc:  # never leak a stack trace to him
+                self.connected = False
+                self.last_error = RouterError(
+                    "حصلت مشكلة غير متوقعة وأنا بجيب بيانات الراوتر.", "%r" % exc)
+                return []
+        finally:
+            try:
+                self.lock.release()
+            except RuntimeError:
+                pass
 
 
 # ----------------------------------------------------------------------------
@@ -1908,39 +1930,114 @@ def device_card(dev, st, store):
              esc(dev.ip or "بدون عنوان"), bar, usage_line, pills)
 
 
-def render_home(app):
-    error_html = ""
-    if app.last_error is not None:
-        error_html = """
+def error_card(exc):
+    return """
 <div class="card">
   <h2>مش قادر أوصل للراوتر</h2>
   <div class="flash err">%s</div>
-  <div class="muted">اتأكد إن الموبايل على واي فاي البيت، وبعدين اضغط تحديث.</div>
-  <a class="btn" href="/">تحديث</a>
+  <div class="muted">اتأكد إن الموبايل على واي فاي البيت، وإن الراوتر شغال، وبعدين جرّب تاني.</div>
+  <button class="btn" onclick="load(true)">حاول تاني</button>
   <a class="btn alt" href="/diag">افتح التشخيص وصوّر الشاشة</a>
   <details><summary>التفاصيل التقنية</summary><pre>%s</pre></details>
-</div>""" % (esc(app.last_error.ar), esc(app.last_error.detail))
+</div>""" % (esc(getattr(exc, "ar", str(exc))), esc(getattr(exc, "detail", "")))
+
+
+def render_home_fragment(app):
+    parts = []
+    if app.last_error is not None:
+        parts.append(error_card(app.last_error))
     devices = sorted(app.devices, key=lambda d: (not d.active, -(d.rx + d.tx)))
-    body = ""
     if devices:
         cards = "".join(device_card(d, app.store.device_state(d.mac), app.store) for d in devices)
         online = len([d for d in devices if d.active])
         now = time.strftime("%I:%M %p").replace("AM", "ص").replace("PM", "م")
-        body = """<div class="card">
+        parts.append("""<div class="card">
         <div class="row"><div class="big">%d جهاز متوصل</div><div class="muted">%s</div></div>
         <div class="hint">دوس على أي جهاز تحدد سرعته أو تعمل له أولوية أو تحدد له جيجا.</div>
-        </div>%s""" % (online, esc(now), cards)
+        </div>""" % (online, esc(now)))
+        parts.append(cards)
     elif app.last_error is None:
-        body = """<div class="card"><h2>مفيش أجهزة ظاهرة</h2>
+        parts.append("""<div class="card"><h2>مفيش أجهزة ظاهرة</h2>
         <p class="muted">التطبيق متوصل بالراوتر بس مش شايف أجهزة. جرّب تحديث الصفحة، ولو فضلت فاضية افتح شاشة التشخيص وشوف الرد.</p>
-        <a class="btn" href="/">تحديث</a></div>"""
-    body += """<div class="card">
+        <button class="btn" onclick="load(true)">تحديث</button></div>""")
+    parts.append("""<div class="card">
     <h2>ملاحظات مهمة</h2>
     <div class="muted">• أولوية الألعاب بتأثر على الرفع (اللي الموبايل بيبعته)، مش على التحميل.<br>
     • عدّاد الجيجا بيحسب طول ما التطبيق شغال بس. لو قفلت التطبيق أو الراوتر اتفصل، الفترة دي مش محسوبة.<br>
     • لو الراوتر عمل ريستارت، التطبيق بيفهم إن العدادات رجعت من الأول ومش بيحسبها مرتين.</div>
-    </div>"""
-    return page("الراوتر", error_html + body, "/", sub=_sub_title(app), refresh=30)
+    </div>""")
+    return "".join(parts)
+
+
+SHELL_JS = """
+<script>
+var FRAG = "__FRAG__";
+var REFRESH = __REFRESH__;
+var LOADING = "__LOADING__";
+var box = document.getElementById("content");
+var loader = document.getElementById("loader");
+function setLoading(on, text) {
+  if (on) {
+    loader.querySelector(".txt").textContent = text || LOADING;
+    loader.style.display = "";
+  } else {
+    loader.style.display = "none";
+  }
+}
+function show(html) { setLoading(false); box.innerHTML = html; }
+function fail() {
+  setLoading(false);
+  box.innerHTML = '<div class="card"><h2>الراوتر مش بيرد</h2>' +
+    '<div class="flash err">مش قادر أوصل للراوتر دلوقتي. اتأكد إنك على واي فاي البيت وإن الراوتر شغال.</div>' +
+    '<button class="btn" onclick="load(true)">حاول تاني</button>' +
+    '<a class="btn alt" href="/diag">افتح التشخيص وصوّر الشاشة</a></div>';
+}
+function load(force, silent) {
+  if (!silent) { setLoading(true); }
+  var url = FRAG + (force ? ((FRAG.indexOf("?") >= 0 ? "&" : "?") + "force=1") : "");
+  var ctl = new AbortController();
+  var timer = setTimeout(function () { ctl.abort(); }, 15000);
+  fetch(url, { signal: ctl.signal, cache: "no-store" })
+    .then(function (r) { return r.text(); })
+    .then(function (h) { clearTimeout(timer); show(h); })
+    .catch(function () { clearTimeout(timer); fail(); });
+}
+load(false, false);
+if (REFRESH > 0) { setInterval(function () { load(false, true); }, REFRESH * 1000); }
+</script>
+"""
+
+
+def render_shell(title, active, sub, frag_url, loading="بجيب الأجهزة…", refresh_seconds=0):
+    nav_html = "".join(
+        '<a href="%s" class="%s"><span class="ico">%s</span>%s</a>' % (
+            url, "active" if url == active else "", icon, label)
+        for url, icon, label in NAV)
+    script = (SHELL_JS.replace("__FRAG__", frag_url)
+              .replace("__REFRESH__", str(int(refresh_seconds)))
+              .replace("__LOADING__", loading))
+    return """<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>%s</title>
+<style>%s</style>
+</head>
+<body>
+<header><div>%s<div class="sub">%s</div></div><div style="font-size:24px">📶</div></header>
+<main>
+  <div id="loader" class="card" style="text-align:center">
+    <div class="spin"></div>
+    <div class="txt muted">%s</div>
+  </div>
+  <div id="content"></div>
+  <noscript><div class="card"><a class="btn" href="%s">اضغط هنا لو الصفحة واقفة</a></div></noscript>
+</main>
+<nav>%s</nav>
+%s
+</body>
+</html>""" % (esc(title), CSS, esc(title), esc(sub), esc(loading), esc(frag_url), nav_html, script)
 
 
 def _sub_title(app):
@@ -1950,7 +2047,7 @@ def _sub_title(app):
     return "متوصل · %d جهاز على الشبكة" % online
 
 
-def render_device(app, mac, flash=None):
+def render_device_fragment(app, mac, flash=None):
     mac = mac_norm(mac)
     dev = None
     for item in app.devices:
@@ -2057,7 +2154,9 @@ def render_device(app, mac, flash=None):
        esc(mac), "unblock" if blocked else "block",
        "alt" if blocked else "red", "فك الحجب" if blocked else "احجب الجهاز",
        esc(mac))
-    return page(dev.name, body, "/", flash=flash, sub=dev.kind_label)
+    if flash:
+        body = '<div class="flash %s">%s</div>' % (esc(flash[0]), esc(flash[1])) + body
+    return body
 
 
 def A_dummy_device(mac, st):
@@ -2262,13 +2361,27 @@ class Handler(_http_server.BaseHTTPRequestHandler):
                 if path != "/settings":
                     return self._redirect("/settings?m=" + urllib.parse.quote("اكتب كلمة سر الراوتر الأول") + "&k=info")
             if path == "/":
-                app.refresh()
-                return self._send_html(render_home(app))
+                return self._send_html(render_shell(
+                    "الراوتر", "/", _sub_title(app), "/frag/home",
+                    loading="بجيب الأجهزة…", refresh_seconds=30))
+            if path == "/frag/home":
+                force = (query.get("force") or ["0"])[0] == "1"
+                app.refresh(force=force)
+                return self._send_html(render_home_fragment(app))
             if path == "/dev":
                 mac = (query.get("mac") or [""])[0]
-                if not app.devices:
-                    app.refresh()
-                return self._send_html(render_device(app, mac, self._flash_from_query(query)))
+                frag = "/frag/device?mac=" + urllib.parse.quote(mac)
+                if query.get("m"):
+                    frag += "&m=" + urllib.parse.quote((query.get("m") or [""])[0])
+                    frag += "&k=" + urllib.parse.quote((query.get("k") or ["ok"])[0])
+                return self._send_html(render_shell(
+                    "بيانات الجهاز", "/", _sub_title(app), frag,
+                    loading="بجيب بيانات الجهاز…"))
+            if path == "/frag/device":
+                mac = (query.get("mac") or [""])[0]
+                force = (query.get("force") or ["0"])[0] == "1"
+                app.refresh(force=force)
+                return self._send_html(render_device_fragment(app, mac, self._flash_from_query(query)))
             if path == "/settings":
                 return self._send_html(render_settings(app, self._flash_from_query(query)))
             if path == "/diag":
@@ -2467,7 +2580,7 @@ class Poller(threading.Thread):
     def run(self):
         while True:
             try:
-                self.app.refresh()
+                self.app.refresh(blocking=False)
                 blocked = self.app.controller.enforce_caps(self.app.devices)
                 if blocked:
                     self.app.poll_note = "اتحجب %d جهاز بسبب حد الجيجا" % len(blocked)
@@ -2483,7 +2596,7 @@ def build_app(settings, mock=None, state_dir=None):
                           user=settings.get("user", "admin"),
                           scheme=settings.get("scheme", "https"),
                           port=settings.get("port") or None,
-                          diag=diag)
+                          diag=diag, timeout=5)
     if state_dir:
         store = Store(state_file=os.path.join(state_dir, "state.json"),
                       settings_file=os.path.join(state_dir, "settings.json"))
@@ -2496,7 +2609,25 @@ def build_app(settings, mock=None, state_dir=None):
     return AppState(client, store, controller, diag, mock=mock)
 
 
+def _existing_instance(port):
+    """True when an older copy of this app already answers on that port."""
+    try:
+        import urllib.request as _urlreq
+        with _urlreq.urlopen("http://127.0.0.1:%d/healthz" % port, timeout=2) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        return bool(data.get("version"))
+    except Exception:
+        return False
+
+
 def run_server(app, port=8765, tries=12):
+    if _existing_instance(port):
+        print("")
+        print("  فيه نسخة من التطبيق شغالة بالفعل على البورت %d." % port)
+        print("  تقدر تفتحها على طول: http://127.0.0.1:%d/" % port)
+        print("  ولو عايز تشغّل النسخة الجديدة: اضغط Ctrl+C في Termux الأول، وبعدين شغّل السطر تاني.")
+        print("")
+        return 0
     handler = type("BoundHandler", (Handler,), {"app": app})
     server = None
     last_error = None
@@ -2511,7 +2642,8 @@ def run_server(app, port=8765, tries=12):
     if server is None:
         print("مش قادر أفتح بورت على الموبايل: %s" % last_error)
         return 1
-    Poller(app, interval=20).start()
+    server.daemon_threads = True
+    Poller(app, interval=30).start()
     url = "http://127.0.0.1:%d/" % port
     print("")
     print("  ✅ التطبيق شغال")
@@ -2523,7 +2655,7 @@ def run_server(app, port=8765, tries=12):
     print("")
     sys.stdout.flush()
     try:
-        server.serve_forever()
+        server.serve_forever(poll_interval=0.2)
     except KeyboardInterrupt:
         print("\nقفلنا التطبيق.")
     finally:
