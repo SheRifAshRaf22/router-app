@@ -393,16 +393,19 @@ class RouterClient(object):
         self.last_used = 0.0
         self.router_info = {}
         self.notes = []
+        self.last_login_seconds = None
+        self.login_attempts = 1
         self._ssl_ctx = ssl._create_unverified_context()
 
     # -- low level ---------------------------------------------------------
-    def _conn(self):
+    def _conn(self, timeout=None):
+        timeout = timeout or self.timeout
         if self.scheme == "https":
             return _http_client.HTTPSConnection(self.host, self.port or 443,
-                                                timeout=self.timeout, context=self._ssl_ctx)
-        return _http_client.HTTPConnection(self.host, self.port or 80, timeout=self.timeout)
+                                                timeout=timeout, context=self._ssl_ctx)
+        return _http_client.HTTPConnection(self.host, self.port or 80, timeout=timeout)
 
-    def _request(self, method, path, body=None, extra_headers=None, note=""):
+    def _request(self, method, path, body=None, extra_headers=None, note="", timeout=None):
         headers = {
             "Host": self.host,
             "User-Agent": "Mozilla/5.0 (Linux; Android 14) router-app/" + APP_VERSION,
@@ -419,23 +422,28 @@ class RouterClient(object):
         data = None
         if body is not None:
             data = body if isinstance(body, bytes) else body.encode("utf-8")
-        conn = self._conn()
+        conn = self._conn(timeout)
         try:
             conn.request(method, path, body=data, headers=headers)
             resp = conn.getresponse()
             raw = resp.read()
             status = resp.status
             hdrs = resp.getheaders()
+        except socket.timeout as exc:
+            self.diag.add(method, path, 0, body, "", "timeout after %ss: %s" % (timeout or self.timeout, exc), False)
+            raise RouterError(
+                "الراوتر بطيء ومردّش في الوقت المحدد (%s ثانية). جرّب تاني، ولو دايمًا بيحصل زوّد وقت الانتظار من الإعدادات." % (timeout or self.timeout),
+                "Timeout after %ss on %s %s" % (timeout or self.timeout, method, path), "timeout")
         except ssl.SSLError as exc:
             self.diag.add(method, path, 0, body, "", "SSL error: %s" % exc, False)
             raise RouterError(
                 "مش قادر أفتح اتصال آمن بالراوتر. اتأكد إنك على واي فاي البيت.",
                 "SSLError: %s" % exc)
-        except (socket.timeout, OSError) as exc:
+        except OSError as exc:
             self.diag.add(method, path, 0, body, "", "network error: %s" % exc, False)
             raise RouterError(
                 "الراوتر مش بيرد. اتأكد إن الموبايل متوصل بواي فاي البيت وإن الراوتر شغال.",
-                "Network: %s" % exc)
+                "Network: %s" % exc, "network")
         finally:
             try:
                 conn.close()
@@ -449,8 +457,8 @@ class RouterClient(object):
         return status, text
 
     # -- login -------------------------------------------------------------
-    def get_plain_json(self, path):
-        status, text = self._request("GET", path, note="بدون تسجيل دخول")
+    def get_plain_json(self, path, timeout=None):
+        status, text = self._request("GET", path, note="بدون تسجيل دخول", timeout=timeout)
         try:
             return json.loads(text)
         except Exception:
@@ -458,10 +466,10 @@ class RouterClient(object):
                 "الراوتر رد بحاجة مش متوقعة، وغالباً الفيرموير بتاع WE مقفّل الواجهة اللي التطبيق بيستخدمها. صوّر شاشة التشخيص وابعت الصورة.",
                 "non-JSON reply (%s): %s" % (status, text[:400]))
 
-    def fetch_info(self):
+    def fetch_info(self, timeout=None):
         info = {}
         try:
-            basic = self.get_plain_json("/getBasicInformation")
+            basic = self.get_plain_json("/getBasicInformation", timeout=timeout)
             info["model"] = basic.get("ModelName") or basic.get("Model") or ""
             info["firmware"] = basic.get("SoftwareVersion") or basic.get("FirmwareVersion") or ""
             info["basic_raw"] = basic
@@ -470,11 +478,11 @@ class RouterClient(object):
         self.router_info = info
         return info
 
-    def _fetch_pubkey(self):
+    def _fetch_pubkey(self, timeout=None):
         last_err = None
         for path in ("/getRSAPublicKey", "/getRSAPublickKey", "/getRSAPublickey"):
             try:
-                data = self.get_plain_json(path)
+                data = self.get_plain_json(path, timeout=timeout)
             except RouterError as exc:
                 last_err = exc
                 continue
@@ -492,15 +500,35 @@ class RouterClient(object):
             "الراوتر مش راضي يديني مفتاح التشفير. جرب تقفل الصفحة وتفتح التطبيق تاني.",
             "pubkey fetch failed: %s" % (last_err.detail if last_err else "no reply"))
 
-    def login(self, force=False):
+    def login(self, force=False, probe=None):
+        """Log in. With probe=N: check the router answers within N seconds first, then log
+        in with the full configured timeout, so a slow but alive router still connects."""
+        if probe:
+            started = time.time()
+            self.login_attempts = 1
+            try:
+                self.get_plain_json("/getBasicInformation", timeout=probe)
+            except RouterError as exc:
+                if exc.kind in ("timeout", "network"):
+                    self.notes.append("المحاولة السريعة (%ss) مردّتش، بنعيد بمهلة %ss" % (probe, self.timeout))
+                    self.login_attempts = 2
+                else:
+                    raise
+            try:
+                return self._login_once(force=True, timeout=self.timeout)
+            finally:
+                self.last_login_seconds = round(time.time() - started, 1)
+        return self._login_once(force, self.timeout)
+
+    def _login_once(self, force=False, timeout=None):
         with self.lock:
             if self.logged_in and not force and (time.time() - self.last_used) < 200:
                 return True
             self.logged_in = False
             self.csrf = None
             self.aes_key = None
-            info = self.fetch_info()
-            pem = self._fetch_pubkey()
+            info = self.fetch_info(timeout=timeout)
+            pem = self._fetch_pubkey(timeout=timeout)
             payload = {
                 "Input_Account": self.user,
                 "Input_Passwd": base64.b64encode(self.password.encode("utf-8")).decode(),
@@ -522,7 +550,8 @@ class RouterClient(object):
                 send_body = json.dumps(envelope)
             else:
                 send_body = body_text
-            status, text = self._request("POST", "/UserLogin", send_body, note="تسجيل الدخول")
+            started = time.time()
+            status, text = self._request("POST", "/UserLogin", send_body, note="تسجيل الدخول", timeout=timeout)
             data = self._decode_response(text, status, "login")
             result = str(data.get("result", ""))
             if status == 401 or "Invalid" in result or "Locked" in result:
@@ -545,6 +574,7 @@ class RouterClient(object):
                 self.csrf = ""
             self.logged_in = True
             self.last_used = time.time()
+            self.last_login_seconds = round(time.time() - started, 1)
             if not self.cookie:
                 self.notes.append("الراوتر مش باعت كوكي جلسة. لو الطلبات رجعت 401، ده السبب.")
             return True
@@ -811,14 +841,109 @@ def save_json(path, data, private=False):
 
 
 DEFAULT_SETTINGS = {
-    "host": "192.168.1.1",
+    "host": "",
     "scheme": "https",
     "user": "admin",
     "password": "",
     "remember": True,
     "mock": False,
     "port": 0,
+    "timeout": 30,
 }
+
+
+USUAL_GATEWAYS = ["192.168.1.1", "192.168.0.1", "192.168.100.1", "10.0.0.1",
+                  "172.16.0.1", "192.168.2.1"]
+
+
+def _hex_le_ip(value):
+    """The kernel prints the gateway as little-endian hex: 0101A8C0 -> 192.168.1.1."""
+    try:
+        raw = bytes.fromhex(value or "")
+    except Exception:
+        return None
+    if len(raw) != 4:
+        return None
+    return ".".join(str(b) for b in reversed(raw))
+
+
+def read_default_gateway():
+    """(gateway, interface) from /proc/net/route. Android may hide this file."""
+    try:
+        with open("/proc/net/route", "r") as fh:
+            lines = fh.read().splitlines()[1:]
+    except Exception:
+        return None, None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 4:
+            continue
+        iface, dest, gw, flags = parts[0], parts[1], parts[2], parts[3]
+        if dest == "00000000" and gw != "00000000":
+            ip = _hex_le_ip(gw)
+            if ip and ip != "0.0.0.0":
+                return ip, iface
+    return None, None
+
+
+def phone_ip():
+    """The phone's own address on the wifi, without sending any packet."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        sock.connect(("8.8.8.8", 80))
+        return sock.getsockname()[0]
+    except Exception:
+        return None
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def detect_network():
+    ip = phone_ip()
+    gateway, iface = read_default_gateway()
+    candidates = []
+
+    def add(value):
+        if value and value not in candidates:
+            candidates.append(value)
+
+    add(gateway)
+    if ip and ip.count(".") == 3 and not ip.startswith("127."):
+        add(".".join(ip.split(".")[:3] + ["1"]))
+    for guess in USUAL_GATEWAYS:
+        add(guess)
+    return {"ip": ip or "", "gateway": gateway or "", "iface": iface or "",
+            "candidates": candidates}
+
+
+def port_open(host, port, timeout=1.2):
+    try:
+        sock = socket.create_connection((host, port), timeout=timeout)
+        sock.close()
+        return True
+    except Exception:
+        return False
+
+
+def scan_hosts(hosts, timeout=1.2):
+    """Check 443/80 on several addresses at once. Fast, a couple of seconds at most."""
+    results = {}
+    lock = threading.Lock()
+
+    def work(host):
+        found = {"443": port_open(host, 443, timeout), "80": port_open(host, 80, timeout)}
+        with lock:
+            results[host] = found
+
+    threads = [threading.Thread(target=work, args=(h,), daemon=True) for h in hosts]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout + 1.5)
+    return results
 
 
 class Store(object):
@@ -1499,12 +1624,13 @@ class MockRouter(object):
     """Threaded fake router that speaks the same encrypted protocol."""
 
     def __init__(self, port=0, password="testpass", model="VMG3625-T50B",
-                 firmware="V5.50(ABPM.5)b2_20230619", api_present=True):
+                 firmware="V5.50(ABPM.5)b2_20230619", api_present=True, delay=0):
         import http.server
         self.password = password
         self.model = model
         self.firmware = firmware
         self.api_present = api_present
+        self.delay = delay
         self.lock = threading.Lock()
         self.session = None
         self.fails = 0
@@ -1552,6 +1678,8 @@ class MockRouter(object):
                 pass
 
             def _send(self, code, obj, extra=None):
+                if mock.delay:
+                    time.sleep(mock.delay)
                 body = json.dumps(obj).encode("utf-8") if not isinstance(obj, bytes) else obj
                 self.send_response(code)
                 self.send_header("Content-Type", "application/json")
@@ -1559,7 +1687,10 @@ class MockRouter(object):
                 for key, value in (extra or {}).items():
                     self.send_header(key, value)
                 self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.wfile.write(body)
+                except Exception:
+                    pass
 
             def _body(self):
                 length = int(self.headers.get("Content-Length") or 0)
@@ -1974,8 +2105,14 @@ SHELL_JS = """
 var FRAG = "__FRAG__";
 var REFRESH = __REFRESH__;
 var LOADING = "__LOADING__";
+var WAIT_MS = __WAIT__;
 var box = document.getElementById("content");
 var loader = document.getElementById("loader");
+var ctl = null, timer = null, tick = null, aborted = false;
+function arNum(n) {
+  var d = "٠١٢٣٤٥٦٧٨٩";
+  return String(n).split("").map(function (c) { return d[+c] || c; }).join("");
+}
 function setLoading(on, text) {
   if (on) {
     loader.querySelector(".txt").textContent = text || LOADING;
@@ -1984,23 +2121,50 @@ function setLoading(on, text) {
     loader.style.display = "none";
   }
 }
-function show(html) { setLoading(false); box.innerHTML = html; }
+function stopTimers() {
+  if (timer) { clearTimeout(timer); timer = null; }
+  if (tick) { clearInterval(tick); tick = null; }
+}
+function show(html) { stopTimers(); setLoading(false); box.innerHTML = html; }
 function fail() {
-  setLoading(false);
+  stopTimers(); setLoading(false);
   box.innerHTML = '<div class="card"><h2>الراوتر مش بيرد</h2>' +
     '<div class="flash err">مش قادر أوصل للراوتر دلوقتي. اتأكد إنك على واي فاي البيت وإن الراوتر شغال.</div>' +
     '<button class="btn" onclick="load(true)">حاول تاني</button>' +
+    '<a class="btn alt" href="/settings">غيّر وقت الانتظار</a>' +
     '<a class="btn alt" href="/diag">افتح التشخيص وصوّر الشاشة</a></div>';
 }
+function cancelled() {
+  stopTimers(); setLoading(false);
+  box.innerHTML = '<div class="card"><h2>وقفت المحاولة</h2>' +
+    '<div class="muted">لو الراوتر بطيء، جرّب تاني، أو زوّد وقت الانتظار من الإعدادات.</div>' +
+    '<button class="btn" onclick="load(true)">حاول تاني</button>' +
+    '<a class="btn alt" href="/settings">الإعدادات</a></div>';
+}
 function load(force, silent) {
+  if (ctl) { aborted = true; try { ctl.abort(); } catch (e) {} }
+  stopTimers();
+  aborted = false;
   if (!silent) { setLoading(true); }
+  var started = Date.now();
+  tick = setInterval(function () {
+    if (loader.style.display !== "none") {
+      var secs = Math.round((Date.now() - started) / 1000);
+      loader.querySelector(".txt").textContent = "بيحاول… " + arNum(secs) + " ثانية";
+    }
+  }, 1000);
   var url = FRAG + (force ? ((FRAG.indexOf("?") >= 0 ? "&" : "?") + "force=1") : "");
-  var ctl = new AbortController();
-  var timer = setTimeout(function () { ctl.abort(); }, 15000);
+  ctl = new AbortController();
+  timer = setTimeout(function () { aborted = true; try { ctl.abort(); } catch (e) {} }, WAIT_MS);
   fetch(url, { signal: ctl.signal, cache: "no-store" })
     .then(function (r) { return r.text(); })
-    .then(function (h) { clearTimeout(timer); show(h); })
-    .catch(function () { clearTimeout(timer); fail(); });
+    .then(function (h) { if (!aborted) { show(h); } })
+    .catch(function () { if (!aborted) { fail(); } });
+}
+function cancelLoad() {
+  aborted = true;
+  if (ctl) { try { ctl.abort(); } catch (e) {} }
+  cancelled();
 }
 load(false, false);
 if (REFRESH > 0) { setInterval(function () { load(false, true); }, REFRESH * 1000); }
@@ -2008,13 +2172,14 @@ if (REFRESH > 0) { setInterval(function () { load(false, true); }, REFRESH * 100
 """
 
 
-def render_shell(title, active, sub, frag_url, loading="بجيب الأجهزة…", refresh_seconds=0):
+def render_shell(title, active, sub, frag_url, loading="بجيب الأجهزة…", refresh_seconds=0, wait_ms=95000):
     nav_html = "".join(
         '<a href="%s" class="%s"><span class="ico">%s</span>%s</a>' % (
             url, "active" if url == active else "", icon, label)
         for url, icon, label in NAV)
     script = (SHELL_JS.replace("__FRAG__", frag_url)
               .replace("__REFRESH__", str(int(refresh_seconds)))
+              .replace("__WAIT__", str(int(wait_ms)))
               .replace("__LOADING__", loading))
     return """<!DOCTYPE html>
 <html lang="ar" dir="rtl">
@@ -2030,6 +2195,7 @@ def render_shell(title, active, sub, frag_url, loading="بجيب الأجهزة�
   <div id="loader" class="card" style="text-align:center">
     <div class="spin"></div>
     <div class="txt muted">%s</div>
+    <button class="btn alt small" onclick="cancelLoad()">إلغاء المحاولة</button>
   </div>
   <div id="content"></div>
   <noscript><div class="card"><a class="btn" href="%s">اضغط هنا لو الصفحة واقفة</a></div></noscript>
@@ -2165,8 +2331,77 @@ def A_dummy_device(mac, st):
     return dev
 
 
-def render_settings(app, flash=None):
+CONNECT_JS = """
+<script>
+var WAIT = __WAIT__;
+var box = document.getElementById("testbox");
+var ctl = null, tick = null, timer = null;
+function arNum(n) {
+  var d = "٠١٢٣٤٥٦٧٨٩";
+  return String(n).split("").map(function (c) { return d[+c] || c; }).join("");
+}
+function start() {
+  box.innerHTML = '<div class="card" style="text-align:center"><div class="spin"></div>' +
+    '<div class="txt muted" id="ttext">بيحاول… ٠ ثانية</div>' +
+    '<button class="btn alt small" onclick="stopit()">إلغاء المحاولة</button></div>';
+  var started = Date.now();
+  tick = setInterval(function () {
+    var el = document.getElementById("ttext");
+    if (el) { el.textContent = "بيحاول… " + arNum(Math.round((Date.now() - started) / 1000)) + " ثانية"; }
+  }, 1000);
+  ctl = new AbortController();
+  timer = setTimeout(function () { try { ctl.abort(); } catch (e) {} }, WAIT);
+  fetch("/frag/connect", { signal: ctl.signal, cache: "no-store" })
+    .then(function (r) { return r.text(); })
+    .then(function (h) { clearInterval(tick); clearTimeout(timer); box.innerHTML = h; })
+    .catch(function () {
+      clearInterval(tick); clearTimeout(timer);
+      box.innerHTML = '<div class="card"><h2>وقفت المحاولة</h2>' +
+        '<button class="btn" onclick="start()">حاول تاني</button></div>';
+    });
+}
+function stopit() {
+  if (ctl) { try { ctl.abort(); } catch (e) {} }
+  clearInterval(tick); clearTimeout(timer);
+  box.innerHTML = '<div class="card"><h2>وقفت المحاولة</h2>' +
+    '<div class="muted">لو الراوتر بطيء، زوّد وقت الانتظار وجرّب تاني.</div>' +
+    '<button class="btn" onclick="start()">حاول تاني</button></div>';
+}
+start();
+</script>
+"""
+
+
+def _host_hint(current):
+    net = detect_network()
+    if net.get("gateway") and current and net["gateway"] != current:
+        return "الجيت واي اللي الموبايل شايفه: %s" % net["gateway"]
+    if net.get("gateway"):
+        return "الجيت واي اللي الموبايل شايفه: %s (اتحط لوحده)" % net["gateway"]
+    if net.get("ip"):
+        return "عنوان الموبايل: %s. لو الراوتر مش بيرد، جرّب .1 بتاع نفس الشبكة." % net["ip"]
+    return "العنوان الغالب 192.168.1.1، وتقدر تغيّره لو تعرف عنوان تاني."
+
+
+def render_settings(app, flash=None, test=False, wait_ms=95000):
     s = app.store.settings
+    try:
+        timeout_value = int(s.get("timeout") or 30)
+    except Exception:
+        timeout_value = 30
+    measured = getattr(app.client, "last_login_seconds", None)
+    if measured is None:
+        measured_line = "لسه مجربناش نوصل"
+    elif measured < 1:
+        measured_line = "الراوتر رد في أقل من ثانية"
+    else:
+        measured_line = "الراوتر رد في %g ثانية" % measured
+    if app.last_error is not None:
+        state_line = "مش متوصل ❌"
+    elif app.connected:
+        state_line = "متوصل ✅"
+    else:
+        state_line = "لسه"
     body = """
 <div class="card">
   <h2>بيانات الراوتر</h2>
@@ -2174,27 +2409,79 @@ def render_settings(app, flash=None):
   <form method="post" action="/settings">
     <label>عنوان الراوتر</label>
     <input name="host" value="%s" inputmode="url" dir="ltr">
+    <div class="hint">%s</div>
     <label>كلمة سر الراوتر</label>
     <input name="password" type="password" value="%s" dir="ltr">
+    <label>وقت الانتظار (ثانية)</label>
+    <input name="timeout" type="number" min="5" max="120" step="5" value="%d" inputmode="numeric">
+    <div class="hint">لو الراوتر بطيء زوّد الرقم. من 5 لـ 120 ثانية، والافتراضي 30.</div>
     <label><input type="checkbox" name="remember" value="1" %s style="width:22px;height:22px;vertical-align:middle"> احفظ كلمة السر على الموبايل</label>
     <button class="btn" type="submit">حفظ وتجربة الاتصال</button>
   </form>
 </div>
+%s
 <div class="card">
   <h2>حالة الاتصال</h2>
   <div class="row"><div class="muted">الراوتر</div><div>%s</div></div>
+  <div class="row"><div class="muted">آخر رد</div><div>%s</div></div>
   <div class="row"><div class="muted">الموديل</div><div>%s</div></div>
   <div class="row"><div class="muted">الفيرموير</div><div style="direction:ltr;font-size:14px">%s</div></div>
   <div class="row"><div class="muted">آخر تحديث</div><div>%s</div></div>
   <a class="btn alt" href="/settings">تحديث الحالة</a>
 </div>
-""" % (esc(s.get("host", "")), esc(s.get("password", "")),
+""" % (esc(s.get("host", "")), esc(_host_hint(s.get("host"))),
+       esc(s.get("password", "")), timeout_value,
        "checked" if s.get("remember") else "",
-       "متوصل ✅" if app.connected else "مش متوصل ❌",
+       '<div id="testbox"></div>' if test else "",
+       state_line, esc(measured_line),
        esc((app.router_info or {}).get("model", "-")),
        esc((app.router_info or {}).get("firmware", "-")),
        esc(time.strftime("%I:%M:%S").replace("AM", "ص").replace("PM", "م") if app.last_poll else "-"))
+    if test:
+        body += CONNECT_JS.replace("__WAIT__", str(int(wait_ms)))
     return page("الإعدادات", body, "/settings", flash=flash, sub="بيانات الدخول")
+
+
+def render_network_card(net, scan=None):
+    rows = []
+    for host in net.get("candidates", [])[:8]:
+        state = "لسه"
+        if scan and host in scan:
+            info = scan[host]
+            if info.get("443"):
+                state = "مفتوح 443"
+            elif info.get("80"):
+                state = "مفتوح 80"
+            else:
+                state = "مقفول"
+        rows.append('<div class="row"><div style="direction:ltr;font-size:14px">%s</div><div>%s</div></div>' % (esc(host), esc(state)))
+    return """
+<div class="card">
+  <h2>شبكة الموبايل</h2>
+  <div class="row"><div class="muted">عنوان الموبايل</div><div style="direction:ltr">%s</div></div>
+  <div class="row"><div class="muted">الجيت واي من الموبايل</div><div style="direction:ltr">%s</div></div>
+  <div class="row"><div class="muted">مصدر العنوان</div><div>%s</div></div>
+  <div class="muted" style="margin-top:8px">العناوين اللي بنجربها:</div>
+  %s
+  <button class="btn alt small" onclick="scanNow()">افحص الشبكة</button>
+</div>""" % (esc(net.get("ip") or "-"), esc(net.get("gateway") or "-"),
+             esc("من /proc/net/route" if net.get("gateway") else "مش مقروء، بنجرب العناوين المعتادة"),
+             "".join(rows) or '<div class="muted">-</div>')
+
+
+SCAN_JS = """
+<script>
+function scanNow() {
+  var card = document.getElementById("netcard");
+  card.innerHTML = '<div class="card" style="text-align:center"><div class="spin"></div>' +
+    '<div class="muted">بفحص العناوين…</div></div>';
+  fetch("/frag/scan", { cache: "no-store" })
+    .then(function (r) { return r.text(); })
+    .then(function (h) { card.innerHTML = h; })
+    .catch(function () { card.innerHTML = '<div class="card"><div class="flash err">الفحص مشتغلش</div></div>'; });
+}
+</script>
+"""
 
 
 def render_diag(app, flash=None):
@@ -2216,7 +2503,9 @@ def render_diag(app, flash=None):
         '<div class="row"><div style="direction:ltr;font-size:14px">%s</div><div>%s</div></div>' % (
             esc(oid), "موجود (%s)" % esc(info.get("count")) if info.get("exists") else "مش موجود")
         for oid, info in (caps.get("oids") or {}).items())
+    net = detect_network()
     body = """
+<div id="netcard">%s</div>
 <div class="card">
   <h2>قدرات الراوتر</h2>
   <div class="muted">دي الحاجات اللي التطبيق بيسأل عليها الراوتر عشان يعرف يعمل إيه.</div>
@@ -2229,9 +2518,10 @@ def render_diag(app, flash=None):
   <form method="post" action="/diag/clear"><button class="btn alt" type="submit">تنضيف السجل</button></form>
 </div>
 %s
-""" % (oid_rows or '<div class="muted">لسه متسألناش</div>',
+""" % (render_network_card(net), oid_rows or '<div class="muted">لسه متسألناش</div>',
        esc(json.dumps(caps.get("qos_fields") or {}, ensure_ascii=False, indent=1)),
        "".join(rows) or '<div class="card muted">مفيش طلبات لسه</div>')
+    body += SCAN_JS
     return page("التشخيص", body, "/diag", flash=flash, sub="للمساعدة في التصوير")
 
 
@@ -2299,6 +2589,115 @@ def fmt_mbps(value):
     return int(value) if value == int(value) else value
 
 
+def _wait_ms(app, extra=20):
+    """How long the browser waits before giving up, always longer than the router timeout."""
+    try:
+        timeout = int(app.store.settings.get("timeout") or 30)
+    except Exception:
+        timeout = 30
+    return max(45, timeout * 3 + extra) * 1000
+
+
+def connect_test(app):
+    """Find the router: scan the addresses the phone can see, then log in to the one that answers."""
+    settings = app.store.settings
+    configured = (settings.get("host") or "").strip()
+    fixed_port = int(settings.get("port") or 0)
+    try:
+        app.client.timeout = max(5, min(120, int(settings.get("timeout") or 30)))
+    except Exception:
+        app.client.timeout = 30
+
+    net = detect_network()
+    if fixed_port:
+        order = [configured or "127.0.0.1"]
+        scan = {}
+    else:
+        order = []
+        for host in [configured, net.get("gateway")] + list(net.get("candidates") or []):
+            if host and host not in order:
+                order.append(host)
+        order = order[:8]
+        scan = scan_hosts(order)
+
+    tried = []
+    first_error = None
+    for host in order:
+        if fixed_port:
+            scheme = settings.get("scheme") or "http"
+        else:
+            ports = scan.get(host) or {}
+            if ports.get("443"):
+                scheme = "https"
+            elif ports.get("80"):
+                scheme = "http"
+            else:
+                tried.append((host, "مقفول"))
+                continue
+        app.client.host = host
+        app.client.scheme = scheme
+        app.client.port = fixed_port or None
+        app.client.logged_in = False
+        app.client.cookie = None
+        app.client.csrf = None
+        try:
+            app.client.login(force=True, probe=5)
+        except RouterError as exc:
+            tried.append((host, exc.ar))
+            if first_error is None:
+                first_error = exc
+            continue
+        settings["host"] = host
+        settings["scheme"] = scheme
+        if settings.get("remember"):
+            app.store.save_settings()
+        app.connected = True
+        app.last_error = None
+        try:
+            app.devices = app.controller.devices()
+            app.router_info = app.client.router_info
+            app.last_poll = time.time()
+        except RouterError:
+            pass
+        secs = app.client.last_login_seconds
+        attempts = getattr(app.client, "login_attempts", 1)
+        if secs is None:
+            note = "اتوصلنا"
+        elif secs < 1:
+            note = "الراوتر رد في أقل من ثانية"
+        else:
+            note = "الراوتر رد في %g ثانية" % secs
+        if attempts > 1:
+            note += " (بعد محاولة سريعة الأولى مردّتش)"
+        extra = ""
+        if scheme == "http":
+            extra = '<div class="muted">الراوتر ده بيفتح على http مش https، والتطبيق ظبط نفسه على كده.</div>'
+        return ('<div class="card"><h2>تمام، لقيناه واتوصلنا</h2>'
+                '<div class="flash ok">العنوان: %s · %s</div>%s'
+                '<div class="muted">شايفين %d جهاز على الشبكة.</div>'
+                '<a class="btn" href="/">افتح الأجهزة</a></div>') % (
+                    esc(host), esc(note), extra, len(app.devices))
+
+    if first_error is not None:
+        app.last_error = first_error
+    else:
+        app.last_error = RouterError(
+            "جربت العناوين اللي الموبايل شايفها ومفيش حاجة ردت. اتأكد إنك على واي فاي البيت، وإن الراوتر شغال.",
+            "no open port among %s (phone ip %s, gateway %s)" % (order, net.get("ip"), net.get("gateway")),
+            "network")
+    app.connected = False
+    tried_html = "".join(
+        '<div class="row"><div style="direction:ltr;font-size:14px">%s</div><div>%s</div></div>' % (esc(h), esc(msg))
+        for h, msg in tried[:6])
+    return ('<div class="card"><h2>ملقيناش الراوتر</h2>'
+            '<div class="flash err">%s</div>'
+            '<div class="muted">العناوين اللي جربناها:</div>%s'
+            '<div class="muted" style="margin-top:8px">لو تعرف عنوان الراوتر الصح، اكتبه في خانة العنوان فوق واضغط حفظ.</div>'
+            '<button class="btn" onclick="start()">حاول تاني</button>'
+            '<a class="btn alt" href="/diag">افتح التشخيص</a></div>') % (
+                esc(app.last_error.ar), tried_html)
+
+
 class Handler(_http_server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     app = None  # type: AppState
@@ -2363,7 +2762,7 @@ class Handler(_http_server.BaseHTTPRequestHandler):
             if path == "/":
                 return self._send_html(render_shell(
                     "الراوتر", "/", _sub_title(app), "/frag/home",
-                    loading="بجيب الأجهزة…", refresh_seconds=30))
+                    loading="بجيب الأجهزة…", refresh_seconds=30, wait_ms=_wait_ms(app)))
             if path == "/frag/home":
                 force = (query.get("force") or ["0"])[0] == "1"
                 app.refresh(force=force)
@@ -2376,14 +2775,22 @@ class Handler(_http_server.BaseHTTPRequestHandler):
                     frag += "&k=" + urllib.parse.quote((query.get("k") or ["ok"])[0])
                 return self._send_html(render_shell(
                     "بيانات الجهاز", "/", _sub_title(app), frag,
-                    loading="بجيب بيانات الجهاز…"))
+                    loading="بجيب بيانات الجهاز…", wait_ms=_wait_ms(app)))
             if path == "/frag/device":
                 mac = (query.get("mac") or [""])[0]
                 force = (query.get("force") or ["0"])[0] == "1"
                 app.refresh(force=force)
                 return self._send_html(render_device_fragment(app, mac, self._flash_from_query(query)))
             if path == "/settings":
-                return self._send_html(render_settings(app, self._flash_from_query(query)))
+                test = (query.get("test") or ["0"])[0] == "1"
+                return self._send_html(render_settings(app, self._flash_from_query(query),
+                                                       test=test, wait_ms=_wait_ms(app)))
+            if path == "/frag/connect":
+                return self._send_html(connect_test(app))
+            if path == "/frag/scan":
+                net = detect_network()
+                order = list(net.get("candidates") or [])[:8]
+                return self._send_html(render_network_card(net, scan_hosts(order)))
             if path == "/diag":
                 return self._send_html(render_diag(app, self._flash_from_query(query)))
             if path == "/help":
@@ -2438,22 +2845,27 @@ class Handler(_http_server.BaseHTTPRequestHandler):
         host = (form.get("host") or "").strip() or "192.168.1.1"
         password = form.get("password") or ""
         remember = bool(form.get("remember"))
-        app.store.settings.update({"host": host, "password": password, "remember": remember})
+        try:
+            timeout = int(float(form.get("timeout") or 30))
+        except Exception:
+            timeout = 30
+        timeout = max(5, min(120, timeout))
+        app.store.settings.update({"host": host, "password": password,
+                                   "remember": remember, "timeout": timeout})
         if remember:
             app.store.save_settings()
         app.client.host = host
         app.client.password = password
+        app.client.timeout = timeout
         app.client.logged_in = False
         app.client.cookie = None
         app.client.csrf = None
+        app.client.last_login_seconds = None
         app.client.scheme = "https" if not app.client.port else app.client.scheme
-        try:
-            app.client.login(force=True)
-            app.refresh()
-            app.controller.probe(force=True)
-            return self._redirect("/?m=" + urllib.parse.quote("تمام، اتوصلنا بالراوتر") + "&k=ok")
-        except RouterError as exc:
-            return self._redirect("/settings?m=%s&k=err" % urllib.parse.quote(exc.ar))
+        app.connected = False
+        app.last_error = None
+        # the browser runs the actual test from /settings?test=1, so this POST never hangs
+        return self._redirect("/settings?test=1")
 
     def _dev_speed(self, app, form):
         mac = mac_norm(form.get("mac", ""))
@@ -2591,12 +3003,16 @@ class Poller(threading.Thread):
 
 def build_app(settings, mock=None, state_dir=None):
     diag = DiagLog()
+    try:
+        timeout = max(5, min(120, int(settings.get("timeout") or 30)))
+    except Exception:
+        timeout = 30
     client = RouterClient(host=settings.get("host", "192.168.1.1"),
                           password=settings.get("password", ""),
                           user=settings.get("user", "admin"),
                           scheme=settings.get("scheme", "https"),
                           port=settings.get("port") or None,
-                          diag=diag, timeout=5)
+                          diag=diag, timeout=timeout)
     if state_dir:
         store = Store(state_file=os.path.join(state_dir, "state.json"),
                       settings_file=os.path.join(state_dir, "settings.json"))
@@ -2605,6 +3021,11 @@ def build_app(settings, mock=None, state_dir=None):
     for key, value in settings.items():
         if value not in (None, ""):
             store.settings[key] = value
+    if not store.settings.get("host") and not store.settings.get("port"):
+        net = detect_network()
+        guess = net.get("gateway") or (net.get("candidates") or [""])[0]
+        if guess:
+            store.settings["host"] = guess
     controller = Controller(client, store)
     return AppState(client, store, controller, diag, mock=mock)
 
